@@ -3,6 +3,76 @@
 All notable changes to this binding are documented here. The version is the bound opal
 release plus a packaging revision. `1.0.2-1` is the first release that binds opal `1.0.2`.
 
+## [4.0.0-1] - 2026-12-08
+
+### Changed
+
+- Binds opal 4.0.0. The core now follows the real YMF262. Release 3.0.0 followed
+  Nuked-OPL3 1.8, so rendered output is not bit-identical to 3.0.0-1. The eight C
+  functions keep their names and signatures. The struct layout changes, so a save
+  state taken with 3.0.0-1 does not load.
+- Requires Rust 1.100, the current stable release. The edition stays 2024.
+- Changing NEW (register 105h bit 0) leaves earlier writes as they are, except the
+  last operator or channel register. Any write below 20h stores that register again,
+  so a 105h write applies its waveform or speaker bits under the new mode.
+- While 104h pairs two channels, the second takes key-on from the first. Its own B0h
+  key-on bit, written in the meantime, returns when the pair is split. Each operator
+  of a four-operator voice goes through its own channel's speaker bits and pan, so
+  `pan` on either channel moves that channel's two operators. The second channel's
+  `out_source` lists every operator the pair hears. The first channel's `out_source`
+  lists none.
+- A9h, B9h, and C9h write channel 7. AAh, BAh, and CAh write channel 8. CCh, CDh,
+  and CEh, from either register array, write the feedback of channels 3, 4, and 5,
+  along with a second copy of the connection bit. While the first channel's
+  connection bit is clear, a four-operator pair reads that copy. If the copy is clear
+  and the second channel's own bit is set, the pair uses a fifth routing. Operators
+  1, 2, and 3 run in a chain, and operators 3 and 4 are both heard.
+- The left output is now the delayed one. It is summed after operator slot 32 and the
+  right after slot 14, so operators in slots 0-14 and 33-35 reach the left one sample
+  after the right.
+- `write_reg_buffered` with a full queue applies only the oldest write, and the rest
+  keep their spacing. It used to apply every pending write at once, which could
+  cancel a queued key-off against the key-on behind it.
+- Struct mirrors follow the new layout. `Channel::key_on` replaces
+  `latched_key_scale_number` and holds the channel's B0h key-on bit.
+  `ffi::Opal::pending_left` replaces `pending_right`, because the delayed sum is now
+  the left one. `next_due` replaces `last_due`.
+- The safety sections of `Opal::raw_mut` and `Opal::from_raw` add one condition.
+  `latched_register` must stay below 0x200. The core writes that register again on
+  any write below 20h, and a larger value could index past the operator and channel
+  arrays.
+- An instance is about 18 KiB, down from 66 KiB. Most of the difference is the due
+  time that every queue entry used to carry.
+- The first `sample` after `new` or `set_sample_rate` does not clock the chip.
+  Writes made before that call share the first generated sample. The output
+  trails the chip by two samples.
+- The manifest no longer sets `homepage`, which repeated `repository`. Cargo 1.100
+  warns about the duplicate.
+
+### Added
+
+- `Channel::pair_connection`, the second copy of the connection bit.
+- `ffi::Opal::latched_register` and `latched_value`, the last operator or channel
+  register written.
+- `ffi::Opal::feedback_history`, the feedback memory that replaces
+  `Operator::prev_out`. As on the chip, the channels at the same position in the two
+  banks share a row.
+- `CHANNELS_PER_BANK` and `FEEDBACK_DEPTH`, matching `OPAL_CHANNELS_PER_BANK` and
+  `OPAL_FEEDBACK_DEPTH`. They size `feedback_history`.
+- A test that compares every public constant, sentinel, and enum value with
+  `opal.h`. The layout test also checks the `feedback_history` row stride against
+  the C compiler, so a transposed declaration fails.
+- Tests for the 4.0.0 behavior. They cover a NEW change storing only the latched
+  register again, key-on in a four-operator pair, the second register addresses,
+  routing by the connection copy, a full write queue and the spacing of the rest,
+  the left output delay, and per-channel pan in a four-operator pair.
+
+### Removed
+
+- `QueuedWrite::due`. Queued writes no longer carry a due time, and
+  `ffi::Opal::next_due` spaces them.
+- `Operator::prev_out`. Feedback comes from `ffi::Opal::feedback_history`.
+
 ## [3.0.0-1] - 2026-10-24
 
 ### Changed
@@ -66,7 +136,6 @@ release plus a packaging revision. `1.0.2-1` is the first release that binds opa
   write queue surviving `set_sample_rate`, and pan clamping are covered too.
   So is a raw copy wrapped back with `from_raw`, and a `compile_fail` doctest
   checks that safe code cannot write chip state.
-- Notes on the update are in `doc/3.0.0.md`.
 
 ### Removed
 

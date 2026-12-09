@@ -1,12 +1,11 @@
 [package]
 name = "opal"
-version = "3.0.0-1"
+version = "4.0.0-1"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.100"
 description = "Rust binding for opal, the OPL2/OPL3 (YMF262) FM synthesis emulator"
 license = "MIT"
 repository = "https://github.com/RealBitdancer/opal-rust"
-homepage = "https://github.com/RealBitdancer/opal-rust"
 documentation = "https://docs.rs/opal"
 readme = "README.md"
 keywords = ["opl3", "opl2", "fm", "synthesis", "adlib"]
@@ -15,7 +14,6 @@ include = [
     "src/**/*",
     "vendor/**/*",
     "examples/**/*",
-    "doc/**/*",
     "build.rs",
     "LICENSE",
     "README.md",

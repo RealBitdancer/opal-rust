@@ -20,13 +20,15 @@
 //! chip.render(&mut frames);
 //! ```
 //!
-//! Prefer [`Opal::boxed`] when the ~66 KiB chip state should stay off the stack.
+//! Prefer [`Opal::boxed`] when the ~18 KiB chip state should stay off the stack.
 //!
 //! While NEW (register 105h bit 0) is clear, writes to the second register array
 //! land in the first (except 105h itself), E0h writes keep only waveforms 0-3,
-//! and a C0h write turns on both speakers. Changing NEW does not touch anything
-//! already set, including a waveform 4-7 written earlier. All 18 channels keep
-//! playing, and four-operator pairs follow register 104h alone.
+//! and a C0h write turns on both speakers. Changing NEW leaves earlier writes as
+//! they are, except the last operator or channel register. Any write below 20h
+//! stores that register again, so a 105h write applies its waveform or speaker
+//! bits under the new mode. All 18 channels keep playing, and four-operator
+//! pairs follow register 104h alone.
 //!
 //! [`Opal`] derefs to the raw mirror [`ffi::Opal`], so chip state such as
 //! `chip.op[3].eg_out` reads directly. Safe code cannot write it. The C core
@@ -45,7 +47,7 @@ use core::mem::MaybeUninit;
 use core::ops::Deref;
 
 /// Bound opal major version (`OPAL_VERSION_MAJOR`).
-pub const VERSION_MAJOR: u32 = 3;
+pub const VERSION_MAJOR: u32 = 4;
 /// Bound opal minor version (`OPAL_VERSION_MINOR`).
 pub const VERSION_MINOR: u32 = 0;
 /// Bound opal patch version (`OPAL_VERSION_PATCH`).
@@ -57,8 +59,12 @@ pub const VERSION: u32 = VERSION_MAJOR * 10_000 + VERSION_MINOR * 100 + VERSION_
 pub const OPL3_SAMPLE_RATE: u32 = 49_716;
 /// Number of melodic/rhythm channels in an OPL3 instance.
 pub const CHANNEL_COUNT: usize = 18;
+/// Number of channels in each of the two register arrays.
+pub const CHANNELS_PER_BANK: usize = 9;
 /// Number of operators (slots) in an OPL3 instance.
 pub const OPERATOR_COUNT: usize = 36;
+/// Operator outputs kept per row of [`ffi::Opal::feedback_history`].
+pub const FEEDBACK_DEPTH: usize = 4;
 /// Size of the buffered register-write queue. It holds at most
 /// `WRITE_BUF_SIZE - 1` pending writes.
 pub const WRITE_BUF_SIZE: usize = 4096;
@@ -236,7 +242,6 @@ impl From<StereoSample> for (i16, i16) {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QueuedWrite {
-    pub due: u64,
     pub reg_num: u16,
     pub value: u8,
 }
@@ -261,7 +266,6 @@ pub struct Operator {
     /// [`MOD_OWN_FB`] for the operator's own feedback, or [`OP_NONE`] for none.
     pub mod_source: u8,
     pub out: i16,
-    pub prev_out: i16,
     pub phase: u32,
     pub envelope: u16,
     pub tremolo: u8,
@@ -304,9 +308,14 @@ impl Operator {
 /// `op_slot` holds the indices of the channel's operators in [`ffi::Opal::op`]
 /// ([`OP_NONE`] when absent). `pair_index` is the physical 4-op partner
 /// (0+3, 1+4, 2+5, and the same on bank 1). Init pre-wires those pairs.
-/// Channels that cannot pair (6-8, 15-17) use [`CH_NONE`]. Whether 4-op is
-/// active is [`Channel::chan_type`], not `pair_index`. `out_source` lists up
-/// to four operator indices whose `out` values sum into the channel output.
+/// Channels that cannot pair (6-8, 15-17) use [`CH_NONE`].
+/// [`Channel::chan_type`] says whether 4-op is active. `pair_index` stays
+/// wired while the channel is still two-operator. `out_source` holds up to
+/// four operator indices that this channel hears. An active 4-op pair stores
+/// that whole list on the second channel. Each operator is mixed through its
+/// own channel's speaker bits and pan. `key_on` holds the channel's B0h
+/// key-on bit. `pair_connection` holds the second copy of the connection bit.
+/// Registers CCh to CEh write that copy, and a 4-op pair reads it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Channel {
@@ -323,9 +332,10 @@ pub struct Channel {
     pub right_pan: u16,
     pub f_number: u16,
     pub block: u8,
-    pub latched_key_scale_number: u8,
+    pub key_on: u8,
     pub feedback: u8,
     pub connection: u8,
+    pub pair_connection: u8,
     /// Speaker enables. Bit 0 is the left speaker and bit 1 is the right.
     /// [`Opal::new`] sets both.
     pub output_enable: u8,
@@ -384,7 +394,7 @@ pub const fn carrier_slot(ch: usize) -> usize {
 /// chip.op[3].multiple = 20; // error: cannot assign through `Deref`
 /// ```
 ///
-/// The struct is about 66 KiB. Prefer [`Opal::boxed`] when keeping it off the
+/// The struct is about 18 KiB. Prefer [`Opal::boxed`] when keeping it off the
 /// stack matters.
 #[repr(transparent)]
 #[derive(Clone)]
@@ -409,7 +419,7 @@ impl Deref for Opal {
 impl Opal {
     /// Returns an initialized instance at the given output sample rate in hertz.
     ///
-    /// The chip state is about 66 KiB. For stack-sensitive call sites use
+    /// The chip state is about 18 KiB. For stack-sensitive call sites use
     /// [`Opal::boxed`] instead.
     ///
     /// A rate of `0` selects [`OPL3_SAMPLE_RATE`]. Rates above
@@ -428,7 +438,7 @@ impl Opal {
 
     /// Allocates and initializes an instance on the heap.
     ///
-    /// Prefer this over [`Opal::new`] when the ~66 KiB chip state should not
+    /// Prefer this over [`Opal::new`] when the ~18 KiB chip state should not
     /// live on the stack.
     #[must_use]
     pub fn boxed(sample_rate_hz: u32) -> Box<Self> {
@@ -453,6 +463,7 @@ impl Opal {
     ///
     /// - `sample_rate` in `1..=i32::MAX - 49716`
     /// - `queue_head` below [`WRITE_BUF_SIZE`]
+    /// - `latched_register` below 0x200
     /// - each operator's `multiple` below 16
     /// - each channel's `f_number` below 1024, `block` and `feedback` below 8,
     ///   `connection` at 0 or 1, and `left_pan` and `right_pan` at most 256
@@ -483,14 +494,19 @@ impl Opal {
     /// `i32::MAX - OPL3_SAMPLE_RATE as i32` clamp to that limit. A `u32` that
     /// does not fit in a C `int` is passed as `c_int::MAX`, which the core
     /// then clamps. The write queue and the output history stay in place.
-    /// The resampler phase in [`ffi::Opal::sample_accum`] resets to zero.
+    /// The resampler phase in [`ffi::Opal::sample_accum`] resets to zero, so
+    /// the next [`Opal::sample`] does not clock the chip, as after
+    /// [`Opal::new`].
     #[inline]
     pub fn set_sample_rate(&mut self, sample_rate_hz: u32) {
         // Safety: self is a valid initialized Opal instance.
         unsafe { ffi::opalSetSampleRate(&raw mut self.raw, c_sample_rate(sample_rate_hz)) }
     }
 
-    /// Writes a register immediately, on the same sample as the call.
+    /// Writes a register on the current chip sample.
+    ///
+    /// Writes made before the chip has been clocked share the first generated
+    /// sample. See [`Opal::sample`].
     #[inline]
     pub fn write_reg(&mut self, reg: u16, value: u8) {
         // Safety: self is a valid initialized Opal instance.
@@ -510,9 +526,10 @@ impl Opal {
     /// Queued writes land at least [`WRITE_BUF_DELAY`] chip samples apart, so
     /// a key-off followed by a key-on still restarts the envelope. The spacing
     /// is an emulator convention, much slower than the chip's bus, so a long
-    /// burst falls behind. A call that finds `WRITE_BUF_SIZE - 1` writes
-    /// pending first applies all of them at once, without the spacing, so a
-    /// key-off and key-on among them do not restart the envelope.
+    /// burst falls behind. When the queue already holds `WRITE_BUF_SIZE - 1`
+    /// writes, the call applies the oldest one at once to make room, and the
+    /// rest keep their spacing. Writes pushed out between two samples land
+    /// on the same sample.
     #[inline]
     pub fn write_reg_buffered(&mut self, reg: u16, value: u8) {
         // Safety: self is a valid initialized Opal instance.
@@ -537,7 +554,8 @@ impl Opal {
     /// Sets the panning level for a channel: 0 left, 64 middle, 127 right.
     /// Values above 127 clamp to 127.
     ///
-    /// `ch` is 0 to 17, or 0 to 8 with bit 8 set for the second bank.
+    /// `ch` is 0 to 17, or 0 to 8 with bit 8 set for the second bank. In a
+    /// four-operator pair each channel pans its own two operators.
     #[inline]
     pub fn pan(&mut self, ch: u16, level: u8) {
         // Safety: self is a valid initialized Opal instance.
@@ -545,6 +563,11 @@ impl Opal {
     }
 
     /// Generates one stereo 16-bit PCM sample.
+    ///
+    /// The first call after [`Opal::new`] or [`Opal::set_sample_rate`] does
+    /// not clock the chip. Later calls interpolate between the two latest
+    /// chip samples, so the output trails the chip by two samples, even at
+    /// [`OPL3_SAMPLE_RATE`].
     #[inline]
     #[must_use]
     pub fn sample(&mut self) -> StereoSample {
@@ -613,7 +636,10 @@ impl fmt::Debug for Opal {
 /// uninitialized memory, requires a state that meets the conditions listed on
 /// [`crate::Opal::raw_mut`].
 pub mod ffi {
-    use super::{CHANNEL_COUNT, Channel, OPERATOR_COUNT, Operator, QueuedWrite, WRITE_BUF_SIZE};
+    use super::{
+        CHANNEL_COUNT, CHANNELS_PER_BANK, Channel, FEEDBACK_DEPTH, OPERATOR_COUNT, Operator,
+        QueuedWrite, WRITE_BUF_SIZE,
+    };
     use core::ffi::c_int;
     use core::fmt;
 
@@ -646,13 +672,16 @@ pub mod ffi {
         pub composite_sine: u8,
         pub tremolo_position: u8,
         pub tremolo_level: u8,
+        pub latched_value: u8,
+        pub latched_register: u16,
         pub sample_counter: u16,
         pub hi_hat_phase: u16,
         pub cymbal_phase: u16,
+        pub feedback_history: [[i16; FEEDBACK_DEPTH]; CHANNELS_PER_BANK],
         pub noise: u32,
-        pub pending_right: i32,
+        pub pending_left: i32,
         pub chip_samples: u64,
-        pub last_due: u64,
+        pub next_due: u64,
         pub queue_head: u16,
         pub queue_count: u16,
         pub queue: [QueuedWrite; WRITE_BUF_SIZE],
@@ -746,10 +775,12 @@ mod tests {
         static opal_abi_sizes: [usize; 4];
         static opal_abi_counts: [usize; 4];
         static opal_abi_version: [c_int; 4];
-        static opal_abi_queued_write_offsets: [usize; 3];
-        static opal_abi_operator_offsets: [usize; 20];
-        static opal_abi_channel_offsets: [usize; 13];
-        static opal_abi_opal_offsets: [usize; 30];
+        static opal_abi_constants: [c_int; 19];
+        static opal_abi_queued_write_offsets: [usize; 2];
+        static opal_abi_operator_offsets: [usize; 19];
+        static opal_abi_channel_offsets: [usize; 14];
+        static opal_abi_opal_offsets: [usize; 33];
+        static opal_abi_feedback_history_row: usize;
     }
 
     #[test]
@@ -757,19 +788,22 @@ mod tests {
     fn struct_layouts_match_the_c_compiler() {
         // Safety: symbols are defined by abi_check.c, linked for tests only.
         unsafe {
-            assert_eq!(opal_abi_counts[0], 3);
-            assert_eq!(opal_abi_counts[1], 20);
-            assert_eq!(opal_abi_counts[2], 13);
-            assert_eq!(opal_abi_counts[3], 30);
+            assert_eq!(opal_abi_counts[0], 2);
+            assert_eq!(opal_abi_counts[1], 19);
+            assert_eq!(opal_abi_counts[2], 14);
+            assert_eq!(opal_abi_counts[3], 33);
 
             assert_eq!(size_of::<QueuedWrite>(), opal_abi_sizes[0]);
             assert_eq!(size_of::<Operator>(), opal_abi_sizes[1]);
             assert_eq!(size_of::<Channel>(), opal_abi_sizes[2]);
             assert_eq!(size_of::<ffi::Opal>(), opal_abi_sizes[3]);
             assert_eq!(size_of::<Opal>(), opal_abi_sizes[3]);
+            assert_eq!(
+                size_of::<[i16; FEEDBACK_DEPTH]>(),
+                opal_abi_feedback_history_row
+            );
 
             let queued_write = [
-                offset_of!(QueuedWrite, due),
                 offset_of!(QueuedWrite, reg_num),
                 offset_of!(QueuedWrite, value),
             ];
@@ -781,7 +815,6 @@ mod tests {
                 offset_of!(Operator, key),
                 offset_of!(Operator, mod_source),
                 offset_of!(Operator, out),
-                offset_of!(Operator, prev_out),
                 offset_of!(Operator, phase),
                 offset_of!(Operator, envelope),
                 offset_of!(Operator, tremolo),
@@ -808,9 +841,10 @@ mod tests {
                 offset_of!(Channel, right_pan),
                 offset_of!(Channel, f_number),
                 offset_of!(Channel, block),
-                offset_of!(Channel, latched_key_scale_number),
+                offset_of!(Channel, key_on),
                 offset_of!(Channel, feedback),
                 offset_of!(Channel, connection),
+                offset_of!(Channel, pair_connection),
                 offset_of!(Channel, output_enable),
                 offset_of!(Channel, algorithm),
             ];
@@ -837,13 +871,16 @@ mod tests {
                 offset_of!(ffi::Opal, composite_sine),
                 offset_of!(ffi::Opal, tremolo_position),
                 offset_of!(ffi::Opal, tremolo_level),
+                offset_of!(ffi::Opal, latched_value),
+                offset_of!(ffi::Opal, latched_register),
                 offset_of!(ffi::Opal, sample_counter),
                 offset_of!(ffi::Opal, hi_hat_phase),
                 offset_of!(ffi::Opal, cymbal_phase),
+                offset_of!(ffi::Opal, feedback_history),
                 offset_of!(ffi::Opal, noise),
-                offset_of!(ffi::Opal, pending_right),
+                offset_of!(ffi::Opal, pending_left),
                 offset_of!(ffi::Opal, chip_samples),
-                offset_of!(ffi::Opal, last_due),
+                offset_of!(ffi::Opal, next_due),
                 offset_of!(ffi::Opal, queue_head),
                 offset_of!(ffi::Opal, queue_count),
                 offset_of!(ffi::Opal, queue),
@@ -861,10 +898,38 @@ mod tests {
             assert_eq!(opal_abi_version[2], VERSION_PATCH as c_int);
             assert_eq!(opal_abi_version[3], VERSION as c_int);
         }
-        assert_eq!(VERSION_MAJOR, 3);
+        assert_eq!(VERSION_MAJOR, 4);
         assert_eq!(VERSION_MINOR, 0);
         assert_eq!(VERSION_PATCH, 0);
-        assert_eq!(VERSION, 30_000);
+        assert_eq!(VERSION, 40_000);
+    }
+
+    #[test]
+    fn constants_match_the_c_header() {
+        let binding = [
+            OPL3_SAMPLE_RATE as c_int,
+            CHANNEL_COUNT as c_int,
+            CHANNELS_PER_BANK as c_int,
+            OPERATOR_COUNT as c_int,
+            FEEDBACK_DEPTH as c_int,
+            WRITE_BUF_SIZE as c_int,
+            WRITE_BUF_DELAY as c_int,
+            c_int::from(OP_NONE),
+            c_int::from(MOD_OWN_FB),
+            c_int::from(CH_NONE),
+            EnvelopeStage::OFF.0,
+            EnvelopeStage::ATTACK.0,
+            EnvelopeStage::DECAY.0,
+            EnvelopeStage::SUSTAIN.0,
+            EnvelopeStage::RELEASE.0,
+            ChannelType::TWO_OP.0,
+            ChannelType::FOUR_OP.0,
+            ChannelType::FOUR_OP2.0,
+            ChannelType::DRUM.0,
+        ];
+        // Safety: symbols are defined by abi_check.c, linked for tests only.
+        let header = unsafe { opal_abi_constants };
+        assert_eq!(binding, header);
     }
 
     const TEST_VOICE: &[(u16, u8)] = &[
@@ -1044,11 +1109,7 @@ mod tests {
         assert_eq!(chip.chan[0].output_enable, 3);
 
         chip.write_reg(0x105, 0x01);
-        assert_eq!(chip.chan[0].output_enable, 3);
         chip.write_reg(0xC0, 0x10);
-        assert_eq!(chip.chan[0].output_enable, 1);
-
-        chip.write_reg(0x105, 0x00);
         assert_eq!(chip.chan[0].output_enable, 1);
     }
 
@@ -1060,12 +1121,98 @@ mod tests {
         assert_eq!(chip.op[0].waveform, 3);
 
         chip.write_reg(0x105, 0x01);
-        assert_eq!(chip.op[0].waveform, 3);
         chip.write_reg(0xE0, 0x07);
         assert_eq!(chip.op[0].waveform, 7);
+    }
 
-        chip.write_reg(0x105, 0x00);
+    #[test]
+    fn changing_new_stores_only_the_latched_register_again() {
+        let mut chip = Opal::new(OPL3_SAMPLE_RATE);
+        chip.write_reg(0xC0, 0x10);
+        chip.write_reg(0xE0, 0x07);
+        assert_eq!(chip.latched_register, 0xE0);
+        assert_eq!(chip.latched_value, 0x07);
+        assert_eq!(chip.chan[0].output_enable, 3);
+        assert_eq!(chip.op[0].waveform, 3);
+
+        chip.write_reg(0x105, 0x01);
+        assert_eq!(chip.chan[0].output_enable, 3);
         assert_eq!(chip.op[0].waveform, 7);
+
+        chip.write_reg(0xC0, 0x10);
+        assert_eq!(chip.chan[0].output_enable, 1);
+        chip.write_reg(0x105, 0x00);
+        assert_eq!(chip.chan[0].output_enable, 3);
+        assert_eq!(chip.op[0].waveform, 7);
+    }
+
+    #[test]
+    fn a_paired_second_channel_takes_key_on_from_the_first() {
+        let mut chip = Opal::new(OPL3_SAMPLE_RATE);
+        chip.write_reg(0x105, 0x01);
+        chip.write_reg(0x104, 0x01);
+
+        chip.write_reg(0xB3, 0x20);
+        assert_eq!(chip.chan[3].key_on, 1);
+        assert_eq!(chip.op[carrier_slot(3)].key, 0);
+
+        chip.write_reg(0xB0, 0x20);
+        assert_eq!(chip.op[carrier_slot(0)].key, 1);
+        assert_eq!(chip.op[modulator_slot(3)].key, 1);
+        assert_eq!(chip.op[carrier_slot(3)].key, 1);
+
+        chip.write_reg(0xB0, 0x00);
+        assert_eq!(chip.op[carrier_slot(3)].key, 0);
+
+        chip.write_reg(0x104, 0x00);
+        assert_eq!(chip.op[modulator_slot(3)].key, 1);
+        assert_eq!(chip.op[carrier_slot(3)].key, 1);
+    }
+
+    #[test]
+    fn channel_registers_answer_at_their_second_addresses() {
+        let mut chip = Opal::new(OPL3_SAMPLE_RATE);
+        chip.write_reg(0x105, 0x01);
+
+        chip.write_reg(0xA9, 0x44);
+        chip.write_reg(0xBA, 0x2E);
+        chip.write_reg(0xC9, 0x31);
+        assert_eq!(chip.chan[7].f_number, 0x44);
+        assert_eq!(chip.chan[8].f_number, 0x200);
+        assert_eq!(chip.chan[8].block, 3);
+        assert_eq!(chip.chan[8].key_on, 1);
+        assert_eq!(chip.chan[7].connection, 1);
+
+        chip.write_reg(0xCC, 0x0B);
+        assert_eq!(chip.chan[3].feedback, 5);
+        assert_eq!(chip.chan[3].pair_connection, 1);
+        assert_eq!(chip.chan[3].connection, 0);
+
+        chip.write_reg(0x1CD, 0x03);
+        assert_eq!(chip.chan[4].feedback, 1);
+        assert_eq!(chip.chan[4].pair_connection, 1);
+        assert_eq!(chip.chan[13].pair_connection, 0);
+    }
+
+    #[test]
+    fn a_four_operator_pair_routes_by_the_connection_copy() {
+        let mut chip = Opal::new(OPL3_SAMPLE_RATE);
+        chip.write_reg(0x105, 0x01);
+        chip.write_reg(0x104, 0x01);
+        chip.write_reg(0xC0, 0x30);
+        chip.write_reg(0xC3, 0x31);
+        assert_eq!(chip.chan[3].pair_connection, 1);
+        assert_eq!(chip.chan[3].out_source, [3, 9, OP_NONE, OP_NONE]);
+        assert_eq!(chip.chan[0].out_source, [OP_NONE; 4]);
+        assert_eq!(chip.op[6].mod_source, OP_NONE);
+        assert_eq!(chip.op[9].mod_source, 6);
+
+        chip.write_reg(0xCC, 0x00);
+        assert_eq!(chip.chan[3].connection, 1);
+        assert_eq!(chip.chan[3].pair_connection, 0);
+        assert_eq!(chip.chan[3].out_source, [6, 9, OP_NONE, OP_NONE]);
+        assert_eq!(chip.op[6].mod_source, 3);
+        assert_eq!(chip.op[9].mod_source, OP_NONE);
     }
 
     #[test]
@@ -1156,6 +1303,53 @@ mod tests {
     }
 
     #[test]
+    fn a_full_write_queue_applies_only_the_oldest_write() {
+        let mut chip = Opal::boxed(OPL3_SAMPLE_RATE);
+        let _ = chip.sample();
+        let _ = chip.sample();
+
+        chip.write_reg_buffered(0x20, 0x01);
+        chip.write_reg_buffered(0x21, 0x02);
+        chip.write_reg_buffered(0x22, 0x03);
+        chip.write_regs_buffered(core::iter::repeat_n((0xF5, 0x00), WRITE_BUF_SIZE - 4));
+        assert_eq!(usize::from(chip.queue_count), WRITE_BUF_SIZE - 1);
+        assert_eq!(chip.op[0].multiple, 0);
+
+        let samples_at_overflow = chip.chip_samples;
+        assert!(samples_at_overflow > 0);
+        chip.write_reg_buffered(0xF5, 0x00);
+        assert_eq!(usize::from(chip.queue_count), WRITE_BUF_SIZE - 1);
+        assert_eq!(chip.op[0].multiple, 1);
+        assert_eq!(chip.op[1].multiple, 0);
+        assert_eq!(chip.op[2].multiple, 0);
+        let due_after_overflow = chip.next_due;
+        assert_eq!(
+            due_after_overflow,
+            samples_at_overflow + u64::from(WRITE_BUF_DELAY)
+        );
+
+        while chip.op[1].multiple == 0 {
+            let _ = chip.sample();
+        }
+        assert_eq!(chip.op[1].multiple, 2);
+        assert_eq!(chip.op[2].multiple, 0);
+        assert_eq!(chip.chip_samples, due_after_overflow + 1);
+        assert_eq!(
+            chip.next_due,
+            due_after_overflow + u64::from(WRITE_BUF_DELAY)
+        );
+
+        while chip.op[2].multiple == 0 {
+            let _ = chip.sample();
+        }
+        assert_eq!(chip.op[2].multiple, 3);
+        assert_eq!(
+            chip.chip_samples,
+            due_after_overflow + u64::from(WRITE_BUF_DELAY) + 1
+        );
+    }
+
+    #[test]
     fn set_sample_rate_keeps_queued_writes() {
         let mut chip = Opal::new(OPL3_SAMPLE_RATE);
         chip.write_reg_buffered(0x20, 0x21);
@@ -1209,6 +1403,88 @@ mod tests {
             hard_right_r > hard_right_l * 4,
             "left={hard_right_l} right={hard_right_r}"
         );
+    }
+
+    #[test]
+    fn each_half_of_a_four_operator_pair_uses_its_own_pan() {
+        let mut chip = Opal::boxed(OPL3_SAMPLE_RATE);
+        chip.write_regs([
+            (0x105, 0x01),
+            (0x104, 0x01),
+            (0x20, 0x21),
+            (0x40, 0x3F),
+            (0x60, 0xF0),
+            (0x80, 0x0F),
+            (0x23, 0x21),
+            (0x43, 0x00),
+            (0x63, 0xF0),
+            (0x83, 0x0F),
+            (0x28, 0x21),
+            (0x48, 0x3F),
+            (0x68, 0xF0),
+            (0x88, 0x0F),
+            (0x2B, 0x21),
+            (0x4B, 0x00),
+            (0x6B, 0xF0),
+            (0x8B, 0x0F),
+            (0xC0, 0x30),
+            (0xC3, 0x31),
+            (0xA0, 0x44),
+            (0xB0, 0x32),
+        ]);
+        assert_eq!(chip.chan[0].out_source, [OP_NONE; 4]);
+        assert_eq!(chip.chan[3].out_source, [3, 9, OP_NONE, OP_NONE]);
+
+        let mut frames = [0i16; 4096];
+        chip.pan(0, 0);
+        chip.pan(3, 127);
+        chip.render(&mut frames);
+        let (split_l, split_r) = channel_energy(&frames);
+        assert!(
+            split_l > 1000 && split_r > 1000,
+            "left={split_l} right={split_r}"
+        );
+
+        chip.pan(0, 0);
+        chip.pan(3, 0);
+        chip.render(&mut frames);
+        let (both_left_l, both_left_r) = channel_energy(&frames);
+        assert!(
+            both_left_l > both_left_r * 4,
+            "left={both_left_l} right={both_left_r}"
+        );
+    }
+
+    #[test]
+    fn slots_0_to_14_reach_the_left_output_one_sample_after_the_right() {
+        let mut bank0 = Opal::boxed(OPL3_SAMPLE_RATE);
+        let mut bank1 = Opal::boxed(OPL3_SAMPLE_RATE);
+        bank0.write_regs(TEST_VOICE.iter().copied());
+        bank1.write_regs(TEST_VOICE.iter().map(|&(reg, value)| (reg | 0x100, value)));
+
+        let mut bank0_frames = [0i16; 4096];
+        let mut bank1_frames = [0i16; 4096];
+        bank0.render(&mut bank0_frames);
+        bank1.render(&mut bank1_frames);
+        let bank0_peak = bank0_frames
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        let bank1_peak = bank1_frames
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(bank0_peak > 1000, "bank0_peak was {bank0_peak}");
+        assert!(bank1_peak > 1000, "bank1_peak was {bank1_peak}");
+
+        for pair in bank0_frames.as_chunks::<2>().0.windows(2) {
+            assert_eq!(pair[1][0], pair[0][1]);
+        }
+        for frame in bank1_frames.as_chunks::<2>().0 {
+            assert_eq!(frame[0], frame[1]);
+        }
     }
 
     #[test]
